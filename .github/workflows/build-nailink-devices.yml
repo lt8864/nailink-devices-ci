@@ -1,0 +1,243 @@
+name: Build NaiLink for G7615 / G7615V2 / PT1570-R10
+
+# 三台设备同为 aarch64_cortex-a53 + APK v3，只编一条 arm64 线，一份包通用。
+# 复用上游 jian108/NaiLink 的脚本（web/runtime/cores/packages），跳过上游
+# test/backend/x86 回归省时；版本校验与包校验保留。
+
+on:
+  workflow_dispatch:
+    inputs:
+      nailink_ref:
+        description: 'jian108/NaiLink ref (branch/tag/SHA)'
+        default: 'main'
+        required: true
+      version:
+        description: 'Package version X.Y.Z, must match source'
+        default: '0.6.98'
+        required: true
+      publish_release:
+        description: 'Publish GitHub release with one-click bundle'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nailink-devices-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ inputs.version }}
+      NAILINK_REF: ${{ inputs.nailink_ref }}
+      GOOS: linux
+      CGO_ENABLED: '0'
+      TZ: Asia/Shanghai
+    steps:
+      - name: Checkout CI assets
+        uses: actions/checkout@v7
+        with:
+          path: ci
+
+      - name: Checkout NaiLink source
+        uses: actions/checkout@v7
+        with:
+          repository: jian108/NaiLink
+          ref: ${{ inputs.nailink_ref }}
+          path: nailink
+          submodules: recursive
+
+      - name: Prepare - verify version, arch, patch upstream for arm64-only
+        id: prepare
+        working-directory: nailink
+        run: |
+          set -euo pipefail
+          echo "nailink_ref=$NAILINK_REF version=$VERSION"
+          git rev-parse HEAD
+          git submodule status --recursive || true
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # 上游版本校验：Makefile PKG_VERSION 与 install.sh release 必须与输入一致
+          python3 scripts/publish-openwrt.py check-version "$VERSION"
+          # 三台设备 arch 断言：sdk-matrix apk-arm64 必须含 aarch64_cortex-a53
+          python3 - <<'PY'
+          import json, pathlib
+          matrix = json.loads(pathlib.Path("openwrt/sdk-matrix.json").read_text())
+          row = next((r for r in matrix if r["name"] == "apk-arm64"), None)
+          assert row, "apk-arm64 missing from sdk-matrix.json"
+          assert row["cpu"] == "arm64" and row["format"] == "apk", row
+          assert "aarch64_cortex-a53" in row["architectures"], row["architectures"]
+          print("apk-arm64 sdk sha256:", row["sha256"])
+          print("apk-arm64 sdk url:", row["url"])
+          with open("/tmp/sdk-sha.txt", "w") as fh:
+              fh.write(row["sha256"])
+          # 只编三台设备需要的 arch 标签，省掉其余 8 个 arch 的重复打包
+          row["architectures"] = ["aarch64_cortex-a53"]
+          pathlib.Path("openwrt/sdk-matrix.json").write_text(json.dumps(matrix, indent=2) + "\n")
+          # 上游 build.py 只在 cpu==x86_64 时产出 luci 包（noarch，全架构共用一份）；
+          # arm64 单线时改到 cortex-a53 那轮产出，否则一键包缺 LuCI 面板。
+          build = pathlib.Path("openwrt/build.py")
+          text = build.read_text()
+          old = 'if target["cpu"] == "x86_64":'
+          assert text.count(old) == 1, f"build.py luci condition count={text.count(old)}, upstream changed, re-check"
+          build.write_text(text.replace(old, 'if architecture == "aarch64_cortex-a53":'))
+          print("patched build.py: luci package emitted on aarch64_cortex-a53 pass")
+          PY
+          echo "sdk_sha=$(cat /tmp/sdk-sha.txt)" >> "$GITHUB_OUTPUT"
+          # 脚本语法早期检查（我们自己的 + 上游关键脚本可解析）
+          sh -n ../ci/install/install.sh
+          bash -n ../ci/scripts/assemble-bundle.sh
+          python3 -m py_compile openwrt/runtime.py openwrt/build.py openwrt/singbox.py \
+            openwrt/mihomo.py openwrt/verify-gateway-packages.py \
+            scripts/fetch-openwrt-sdk.py scripts/reuse-protocol-extension.py \
+            scripts/publish-openwrt.py
+          df -h /
+
+      - uses: pnpm/action-setup@v6.0.9
+        with:
+          package_json_file: nailink/package.json
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: nailink/pnpm-lock.yaml
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.0'
+          cache-dependency-path: nailink/wing/go.sum
+
+      - name: Cache OpenWrt SDK archive
+        uses: actions/cache@v5
+        with:
+          path: /tmp/daed-sdk/apk-arm64.tar.zst
+          key: sdk-apk-arm64-${{ steps.prepare.outputs.sdk_sha }}
+
+      - name: Install host deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm zstd build-essential gawk gettext libncurses-dev \
+            libssl-dev python3 rsync unzip
+
+      - name: Build web UI
+        working-directory: nailink
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm --dir apps/web build:openwrt
+          test -f apps/web/dist-openwrt/index.html
+
+      - name: Build optional cores (sing-box / extra / mihomo, arm64)
+        working-directory: nailink
+        run: |
+          set -euo pipefail
+          mkdir -p .build/cores
+          python3 openwrt/singbox.py --cpu arm64 --work /tmp/nailink-core-build \
+            --output .build/optional-core --verify-pins
+          python3 scripts/reuse-protocol-extension.py --cpu arm64 --output .build/extra-core
+          python3 openwrt/mihomo.py --cpu arm64 --work /tmp/nailink-mihomo-build \
+            --output .build/mihomo-core --verify-pins
+          cp .build/optional-core/*-arm64.tar.gz .build/cores/
+          cp .build/extra-core/*-arm64.tar.gz .build/cores/
+          cp .build/mihomo-core/*-arm64.tar.gz .build/cores/
+          ls -lh .build/cores/
+
+      - name: Build runtime (dae eBPF + helpers, arm64)
+        working-directory: nailink
+        run: |
+          set -euo pipefail
+          mkdir -p .build/runtime
+          python3 openwrt/runtime.py --cpu arm64 --wing wing \
+            --web apps/web/dist-openwrt --version "$VERSION" \
+            --work /tmp/daed-runtime-sdk --output .build/runtime
+          ls -lh .build/runtime/
+          file .build/runtime/daed .build/runtime/btf-probe .build/runtime/luci-proxy
+
+      - name: Build APK packages with pinned SDK (apk-arm64)
+        working-directory: nailink
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch-openwrt-sdk.py --target apk-arm64 --work /tmp/daed-sdk
+          python3 openwrt/build.py --target apk-arm64 \
+            --binary .build/runtime/daed --btf-probe .build/runtime/btf-probe \
+            --luci-proxy .build/runtime/luci-proxy --version "$VERSION" \
+            --work /tmp/daed-sdk --output .build/packages
+          python3 openwrt/verify-gateway-packages.py .build/packages /tmp/daed-sdk/apk-arm64
+          ls -lh .build/packages/
+          test -f ".build/packages/daed-router-${VERSION}-aarch64_cortex-a53.apk"
+          test -f ".build/packages/luci-app-daed-router-${VERSION}.apk"
+
+      - name: Assemble one-click bundle
+        run: |
+          set -euo pipefail
+          bash ci/scripts/assemble-bundle.sh "$VERSION" \
+            nailink/.build/packages nailink/.build/cores ci/install dist
+          {
+            echo "## NaiLink $VERSION 一键安装包"
+            echo ""
+            echo "适用: ZTE G7615 / G7615V2 / 友华 PT1570-R10-4GE（aarch64_cortex-a53 + apk，三台通用）"
+            echo ""
+            echo "路由器 SSH 一键命令:"
+            echo '```sh'
+            echo "cd /tmp && uclient-fetch -O nailink.tar.gz https://github.com/${{ github.repository }}/releases/download/nailink-${VERSION}-devices/nailink-${VERSION}-zte-g7615-g7615v2-pt1570.tar.gz && tar -xzf nailink.tar.gz && cd nailink-${VERSION}-devices && sh install.sh"
+            echo '```'
+            echo ""
+            echo "无 BTF 固件 dae 内核不可用，面板里选 sing-box/mihomo；旧 daed 冲突时加 --replace-daed。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nailink-${{ inputs.version }}-devices
+          path: |
+            dist/nailink-${{ inputs.version }}-zte-g7615-g7615v2-pt1570.tar.gz
+            dist/daed-router-${{ inputs.version }}-aarch64_cortex-a53.apk
+            dist/luci-app-daed-router-${{ inputs.version }}.apk
+            dist/SHA256SUMS-release.txt
+
+      - name: Publish release
+        if: inputs.publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="nailink-${VERSION}-devices"
+          notes="$(mktemp)"
+          cat > "$notes" <<EOF
+          NaiLink ${VERSION} 一键安装包，适用 ZTE G7615 / G7615V2 / 友华 PT1570-R10-4GE（三台同为 aarch64_cortex-a53 + APK v3，一份通用）。
+
+          路由器 SSH 一键命令:
+          \`\`\`sh
+          cd /tmp && uclient-fetch -O nailink.tar.gz https://github.com/${{ github.repository }}/releases/download/${tag}/nailink-${VERSION}-zte-g7615-g7615v2-pt1570.tar.gz && tar -xzf nailink.tar.gz && cd nailink-${VERSION}-devices && sh install.sh
+          \`\`\`
+
+          无 BTF 固件 dae 内核不可用，面板里选 sing-box/mihomo；与旧 daed 包冲突时重跑 sh install.sh --replace-daed。卸载: sh install.sh --uninstall
+          EOF
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "release $tag exists, uploading with --clobber"
+          else
+            gh release create "$tag" --repo "${{ github.repository }}" \
+              --title "NaiLink ${VERSION} (G7615/G7615V2/PT1570)" --notes-file "$notes"
+          fi
+          gh release upload "$tag" --repo "${{ github.repository }}" --clobber \
+            "dist/nailink-${VERSION}-zte-g7615-g7615v2-pt1570.tar.gz" \
+            "dist/daed-router-${VERSION}-aarch64_cortex-a53.apk" \
+            "dist/luci-app-daed-router-${VERSION}.apk" \
+            dist/SHA256SUMS-release.txt
+          echo "release: https://github.com/${{ github.repository }}/releases/tag/${tag}"
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nailink-devices-logs
+          path: |
+            nailink/.build/packages/*.tsv
+            dist/
+          if-no-files-found: ignore
