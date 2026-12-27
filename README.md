@@ -14,7 +14,7 @@ Actions → **Build NaiLink for G7615 / G7615V2 / PT1570-R10** → Run workflow�
 
 流程复用上游脚本：web（pnpm 10.24.0 / node 22）→ optional/extra/mihomo core arm64 → runtime arm64（go 1.26.0、clang/llvm/zstd，dae eBPF）→ packages apk-arm64（OpenWrt 25.12.4 SDK，`fetch-openwrt-sdk.py` + `build.py` + `verify-gateway-packages.py`）→ 组装一键包。跳过上游 test/backend/x86 回归省时。
 
-两处对上游的最小适配（prepare 步断言，上游变了会早期失败提醒复核）：
+两处对上游的最小适配（prepare 步只读断言 patch 目标存在，实际改动在 cores 之后——上游 `reuse-protocol-extension.py` 会逐字节校验 `build.py`/`sdk-matrix.json` 等源码与已审核归档一致，提前改会报 Extension source changed，run #1 教训）：
 
 1. `openwrt/sdk-matrix.json` 的 apk-arm64 architectures 只留 `aarch64_cortex-a53`（上游默认 9 个 arch 标签重复打包同一二进制）。
 2. `openwrt/build.py` 只在 `cpu==x86_64` 时产出 luci 包（noarch 共用一份）；arm64 单线改到 cortex-a53 那轮产出，否则一键包缺 LuCI 面板。
