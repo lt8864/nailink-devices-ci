@@ -51,7 +51,7 @@ jobs:
           path: nailink
           submodules: recursive
 
-      - name: Prepare - verify version, arch, patch upstream for arm64-only
+      - name: Prepare - verify version and arch (read-only, no upstream edits)
         id: prepare
         working-directory: nailink
         run: |
@@ -74,17 +74,16 @@ jobs:
           print("apk-arm64 sdk url:", row["url"])
           with open("/tmp/sdk-sha.txt", "w") as fh:
               fh.write(row["sha256"])
-          # 只编三台设备需要的 arch 标签，省掉其余 8 个 arch 的重复打包
-          row["architectures"] = ["aarch64_cortex-a53"]
-          pathlib.Path("openwrt/sdk-matrix.json").write_text(json.dumps(matrix, indent=2) + "\n")
-          # 上游 build.py 只在 cpu==x86_64 时产出 luci 包（noarch，全架构共用一份）；
-          # arm64 单线时改到 cortex-a53 那轮产出，否则一键包缺 LuCI 面板。
-          build = pathlib.Path("openwrt/build.py")
-          text = build.read_text()
+          # 注意：这里只读校验，不改上游源码。reuse-protocol-extension.py 会把
+          # openwrt/{extra.py,extra-sources.json,singbox.py,build.py,sdk-matrix.json,
+          # tor-launch.c} 与已审核归档逐字节比对，prepare 提前改 build.py 或
+          # sdk-matrix.json 会报 "Extension source changed"（run #1 教训）。
+          # 两处 patch 移到 cores 之后、packages 之前的独立步；此处先断言 patch
+          # 目标存在，保证上游变更仍在几分钟内暴露。
+          text = pathlib.Path("openwrt/build.py").read_text()
           old = 'if target["cpu"] == "x86_64":'
           assert text.count(old) == 1, f"build.py luci condition count={text.count(old)}, upstream changed, re-check"
-          build.write_text(text.replace(old, 'if architecture == "aarch64_cortex-a53":'))
-          print("patched build.py: luci package emitted on aarch64_cortex-a53 pass")
+          print("patch targets present; upstream edits deferred until after cores")
           PY
           echo "sdk_sha=$(cat /tmp/sdk-sha.txt)" >> "$GITHUB_OUTPUT"
           # 脚本语法早期检查（我们自己的 + 上游关键脚本可解析）
@@ -147,6 +146,33 @@ jobs:
           cp .build/extra-core/*-arm64.tar.gz .build/cores/
           cp .build/mihomo-core/*-arm64.tar.gz .build/cores/
           ls -lh .build/cores/
+
+      # cores 已通过上游源码逐字节校验，现在才改上游两处（见 prepare 注释）：
+      # 1) sdk-matrix 只留 cortex-a53，省其余 8 个 arch 重复打包；
+      # 2) build.py 的 luci 包（noarch）上游只在 x86_64 轮产出，改到 cortex-a53
+      #    轮产出，否则 arm64 单线一键包缺 LuCI 面板。
+      - name: Patch upstream for arm64-only packaging (after cores)
+        working-directory: nailink
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, pathlib
+          matrix_path = pathlib.Path("openwrt/sdk-matrix.json")
+          matrix = json.loads(matrix_path.read_text())
+          row = next((r for r in matrix if r["name"] == "apk-arm64"), None)
+          assert row and "aarch64_cortex-a53" in row["architectures"], row
+          row["architectures"] = ["aarch64_cortex-a53"]
+          matrix_path.write_text(json.dumps(matrix, indent=2) + "\n")
+          build = pathlib.Path("openwrt/build.py")
+          text = build.read_text()
+          old = 'if target["cpu"] == "x86_64":'
+          assert text.count(old) == 1, f"build.py luci condition count={text.count(old)}, upstream changed, re-check"
+          build.write_text(text.replace(old, 'if architecture == "aarch64_cortex-a53":'))
+          assert 'if architecture == "aarch64_cortex-a53":' in build.read_text()
+          print("patched sdk-matrix (cortex-a53 only) + build.py (luci on cortex-a53 pass)")
+          PY
+          python3 -m py_compile openwrt/build.py
+          python3 -c "import json; m=json.load(open('openwrt/sdk-matrix.json')); r=[x for x in m if x['name']=='apk-arm64'][0]; assert r['architectures']==['aarch64_cortex-a53'], r; print('sdk-matrix assert ok')"
 
       - name: Build runtime (dae eBPF + helpers, arm64)
         working-directory: nailink
